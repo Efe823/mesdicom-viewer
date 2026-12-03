@@ -33,22 +33,18 @@ Architecture (top to bottom; each layer only depends on the ones above it)
 3. QT WIDGETS
      Viewer3D             - VTK GPU volume renderer beside the 2D canvas:
                             layer list, peel slider, cut-away, MIP
-     ImageCanvas          - QGraphicsView: image, pan/zoom/rotate/mirror, W/L drag,
+     ImageCanvas          - QGraphicsView: image, pan/zoom, W/L drag,
                             two-click measurement, segmentation overlay.
-     ViewerPane           - one image pane (header + canvas); 1-4 side by side,
-                            each with its own series, slice, W/L and measurements.
      ControlPanel         - sidebar with all controls.
      ReportRenderer       - printable / PDF measurement report.
 4. APPLICATION
-     MainWindow           - panes, menus, threading; the sidebar always controls
-                            the ACTIVE pane (blue border).
+     MainWindow           - wires the panel to the canvas, menus, threading.
 
 Install: pip install pydicom PyQt6 numpy scikit-image vtk
-Run:     python3 dicom_viewer.py [file.dcm | folder] [--no-3d] [--selftest] [--version]
+Run:     python3 dicom_viewer.py [file.dcm | folder] [--no-3d] [--selftest]
            --no-3d     start without the 3D engine (View → 2D + 3D turns it on later)
            --selftest  print versions/import times and test OpenGL, no window
-           --install-launcher    macOS: ~/Applications/DICOM Viewer.app + Desktop shortcut
-                                 Windows: Start menu + Desktop shortcuts · Linux: menu entry
+           --install-launcher    create ~/Applications/DICOM Viewer.app + Desktop shortcut
            --uninstall-launcher  remove them again
 """
 
@@ -65,12 +61,10 @@ import traceback
 import zlib
 from datetime import datetime
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field, replace as dc_replace
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
-
-APP_VERSION = "2.2"     # shown in the sidebar title and by --version
 
 try:
     import pydicom
@@ -576,24 +570,6 @@ def orientation_labels(orientation: Sequence[float]) -> dict[str, str]:
     return {"right": letter(row), "left": letter(-row), "bottom": letter(col), "top": letter(-col)}
 
 
-def rotated_orientation(labels: dict[str, str], rotation: int, flip_h: bool) -> dict[str, str]:
-    """Edge letters after the VIEW is rotated clockwise by `rotation` degrees
-    (multiple of 90) and then mirrored left/right on screen.
-
-    Rotating 90° clockwise moves the image's top edge to the right side, so
-    with edges in clockwise order [top, right, bottom, left] the screen edge i
-    shows image edge (i - k) mod 4, where k = rotation / 90.
-    """
-    if not labels:
-        return {}
-    edges = [labels["top"], labels["right"], labels["bottom"], labels["left"]]
-    k = (int(rotation) // 90) % 4
-    top, right, bottom, left = (edges[(i - k) % 4] for i in range(4))
-    if flip_h:
-        left, right = right, left
-    return {"top": top, "right": right, "bottom": bottom, "left": left}
-
-
 # ---- window / level ---------------------------------------------------------
 
 def apply_window(image: np.ndarray, center: float, width: float, invert: bool = False) -> np.ndarray:
@@ -659,76 +635,6 @@ class Measurement:
     def as_dict(self) -> dict[str, Any]:
         return {"id": self.id, "slice": self.slice_index, "p1": self.p1, "p2": self.p2,
                 "distance_mm": round(self.distance_mm, 3)}
-
-
-@dataclass
-class ViewState:
-    """Everything Undo can restore in one image pane."""
-    label: str                                  # what the NEXT action did ("Add measurement #2" …)
-    window: tuple[float, float]                 # (center, width)
-    invert: bool
-    preset_index: int
-    rotation: int
-    flip_h: bool
-    measurements: list                          # copies of Measurement
-
-
-class UndoHistory:
-    """Undo / redo stacks for one pane.
-
-    push(state, key): remember the state *before* an action. Repeated actions with
-    the same key within `merge_seconds` (e.g. one long window/level drag) are
-    merged into a single undo step.
-    """
-
-    def __init__(self, limit: int = 100, merge_seconds: float = 1.5) -> None:
-        self.limit, self.merge_seconds = limit, merge_seconds
-        self.undo_stack: list[ViewState] = []
-        self.redo_stack: list[ViewState] = []
-        self._last_key: Optional[str] = None
-        self._last_time = 0.0
-
-    @property
-    def can_undo(self) -> bool:
-        return bool(self.undo_stack)
-
-    @property
-    def can_redo(self) -> bool:
-        return bool(self.redo_stack)
-
-    def push(self, state: ViewState, key: Optional[str] = None, now: Optional[float] = None) -> bool:
-        now = time.monotonic() if now is None else now
-        if key is not None and key == self._last_key and now - self._last_time < self.merge_seconds:
-            self._last_time = now
-            return False
-        self.undo_stack.append(state)
-        del self.undo_stack[:-self.limit]
-        self.redo_stack.clear()
-        self._last_key, self._last_time = key, now
-        return True
-
-    def take_undo(self, current: ViewState) -> Optional[ViewState]:
-        if not self.undo_stack:
-            return None
-        state = self.undo_stack.pop()
-        current.label = state.label
-        self.redo_stack.append(current)
-        self._last_key = None
-        return state
-
-    def take_redo(self, current: ViewState) -> Optional[ViewState]:
-        if not self.redo_stack:
-            return None
-        state = self.redo_stack.pop()
-        current.label = state.label
-        self.undo_stack.append(current)
-        self._last_key = None
-        return state
-
-    def clear(self) -> None:
-        self.undo_stack.clear()
-        self.redo_stack.clear()
-        self._last_key = None
 
 
 def format_dicom_date(value: str) -> str:
@@ -1650,12 +1556,12 @@ from PyQt6.QtGui import (QAction, QBrush, QColor, QFont, QImage,  # noqa: E402
                          QTransform)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup,  # noqa: E402
                              QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog,
-                             QFormLayout, QFrame, QGraphicsEllipseItem, QGridLayout,
+                             QFormLayout, QFrame, QGraphicsEllipseItem,
                              QGraphicsItem, QGraphicsLineItem, QGraphicsPixmapItem,
                              QGraphicsRectItem, QGraphicsScene,
                              QGraphicsSimpleTextItem, QGraphicsView, QGroupBox,
                              QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-                             QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
+                             QMainWindow, QMessageBox, QProgressBar, QPushButton,
                              QScrollArea, QSizePolicy, QSlider, QSplitter,
                              QToolButton, QVBoxLayout, QWidget)
 from PyQt6.QtPrintSupport import QPrintDialog, QPrinter, QPrintPreviewDialog  # noqa: E402
@@ -1699,28 +1605,6 @@ def _load_vtk() -> bool:
     return True
 
 
-# ---- platform helpers ------------------------------------------------------------------
-IS_MAC = sys.platform == "darwin"
-IS_WINDOWS = sys.platform == "win32"
-
-
-def _sc(mac: str, other: str) -> str:
-    """Shortcut text for UI hints: '⌘O' on macOS, 'Ctrl+O' elsewhere."""
-    return mac if IS_MAC else other
-
-
-def default_save_dir() -> str:
-    """The user's Desktop (OneDrive-redirected Desktops included), else home."""
-    try:
-        from PyQt6.QtCore import QStandardPaths
-        path = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
-        if path and os.path.isdir(path):
-            return path
-    except Exception:
-        pass
-    return os.path.expanduser("~")
-
-
 # ---- startup diagnostics -------------------------------------------------------------
 _T0 = time.perf_counter()
 DEBUG = False
@@ -1754,7 +1638,7 @@ class ImageCanvas(QGraphicsView):
       Pan tool      : left-drag pans.
       W/L tool      : left-drag adjusts window (←→ width, ↑↓ level).
       Right-drag    : window/level in any tool.
-      Scroll        : change slice.  Ctrl(⌘)+scroll or trackpad pinch: zoom.
+      Scroll        : change slice.  ⌘/Ctrl+scroll or trackpad pinch: zoom.
       Double-click  : fit to window.
     """
 
@@ -1762,7 +1646,6 @@ class ImageCanvas(QGraphicsView):
     windowDragged = pyqtSignal(float, float)        # d_center, d_width (in data units)
     measurementAdded = pyqtSignal(object)           # Measurement
     cursorInfo = pyqtSignal(str)                    # status-bar text
-    activated = pyqtSignal()                        # clicked / scrolled: make this pane active
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1792,7 +1675,7 @@ class ImageCanvas(QGraphicsView):
         self._values: Optional[np.ndarray] = None             # current slice, modality units
         self._units = ""
         self._slice_index = 0
-        self._tool = Tool.PAN            # measuring starts only via the "Start measuring" button
+        self._tool = Tool.MEASURE
         self._first_point: Optional[QPointF] = None
         self._preview_line: Optional[QGraphicsLineItem] = None
         self._preview_marker: Optional[QGraphicsEllipseItem] = None
@@ -1806,14 +1689,8 @@ class ImageCanvas(QGraphicsView):
         self._annotations: dict[str, list[str]] = {}
         self._orient: dict[str, str] = {}
         self.show_annotations = True
-        # View geometry, rebuilt into one transform by _apply_view_transform():
-        self._zoom = 1.0                 # screen pixels per scene unit
-        self._rotation = 0               # clockwise degrees: 0 / 90 / 180 / 270
-        self._flip_h = False             # mirrored left <-> right on screen
-        self._image_rect = QRectF()      # the image in scene coordinates
 
-        self.hint = QLabel("Open a DICOM file or folder  (" + _sc("⌘O / ⇧⌘O", "Ctrl+O / Ctrl+Shift+O")
-                           + ")\nor drop it here", self)
+        self.hint = QLabel("Open a DICOM file or folder  (⌘O / ⇧⌘O)\nor drop it here", self)
         self.hint.setObjectName("emptyHint")
         self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -1836,7 +1713,7 @@ class ImageCanvas(QGraphicsView):
         self.viewport().update()
 
     def zoom_percent(self) -> float:
-        return self._zoom * 100.0
+        return self.transform().m11() * 100.0
 
     def drawForeground(self, painter: QPainter, rect: QRectF) -> None:
         if not self.show_annotations or not self._image_shape:
@@ -1859,12 +1736,7 @@ class ImageCanvas(QGraphicsView):
             painter.drawText(QPointF(x, y), text)
 
         corners = dict(self._annotations)
-        view_info = f"Zoom: {self.zoom_percent():.0f}%"
-        if self._rotation:
-            view_info += f"   Rotated {self._rotation}°"
-        if self._flip_h:
-            view_info += "   Mirrored"
-        corners["bl"] = list(corners.get("bl", [])) + [view_info]
+        corners["bl"] = list(corners.get("bl", [])) + [f"Zoom: {self.zoom_percent():.0f}%"]
         for corner, lines in corners.items():
             for i, line in enumerate(lines):
                 w = fm.horizontalAdvance(line)
@@ -1872,7 +1744,7 @@ class ImageCanvas(QGraphicsView):
                 y = pad + fm.ascent() + i * lh if corner[0] == "t" \
                     else vh - pad - fm.descent() - (len(lines) - 1 - i) * lh
                 draw(x, y, line)
-        o = rotated_orientation(self._orient, self._rotation, self._flip_h)
+        o = self._orient
         if o:
             draw((vw - fm.horizontalAdvance(o["top"])) / 2, pad + fm.ascent(), o["top"])
             draw((vw - fm.horizontalAdvance(o["bottom"])) / 2, vh - pad - fm.descent(), o["bottom"])
@@ -1898,10 +1770,7 @@ class ImageCanvas(QGraphicsView):
             # Correct aspect ratio for non-square pixels: scale Y by row/col spacing.
             ratio = pixel_spacing[0] / pixel_spacing[1] if pixel_spacing[1] > 0 else 1.0
             self._pixmap_item.setTransform(QTransform.fromScale(1.0, ratio))
-            self._image_rect = self._pixmap_item.mapRectToScene(QRectF(0, 0, cols, rows))
-            # Extra room around the image so it can be moved freely inside the pane.
-            r = self._image_rect
-            self.scene().setSceneRect(r.adjusted(-r.width(), -r.height(), r.width(), r.height()))
+            self.scene().setSceneRect(self._pixmap_item.mapRectToScene(QRectF(0, 0, cols, rows)))
 
         if slice_index != self._slice_index or new_geometry:
             self._slice_index = slice_index
@@ -1929,83 +1798,17 @@ class ImageCanvas(QGraphicsView):
         self._has_fitted = False
         self._auto_fit = True
         self._annotations, self._orient = {}, {}
-        self._zoom, self._rotation, self._flip_h = 1.0, 0, False
-        self._image_rect = QRectF()
-
-    # ---- zoom / rotate / flip / move -------------------------------------------------
-    def _apply_view_transform(self, anchor: Optional[QPointF] = None) -> None:
-        """Rebuild the view transform: rotate, then mirror on screen, then zoom.
-
-        anchor: a viewport position that must stay over the same image point
-        (zooming under the mouse); otherwise the view centre is kept.
-        """
-        center = self.mapToScene(self.viewport().rect().center())
-        anchor_scene = self.mapToScene(anchor.toPoint()) if anchor is not None else None
-        t = (QTransform().rotate(self._rotation)
-             * QTransform.fromScale(-1.0 if self._flip_h else 1.0, 1.0)
-             * QTransform.fromScale(self._zoom, self._zoom))
-        self.setTransform(t)
-        if anchor_scene is not None:
-            delta = self.mapFromScene(anchor_scene) - anchor.toPoint()
-            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() + delta.x())
-            self.verticalScrollBar().setValue(self.verticalScrollBar().value() + delta.y())
-        else:
-            self.centerOn(center)
-        self.viewport().update()
 
     def fit(self) -> None:
-        """Whole image visible and centred (keeps rotation / mirroring)."""
         self._auto_fit = True
-        if not self._image_shape or self._image_rect.isEmpty():
-            return
-        r = self._image_rect
-        w, h = (r.height(), r.width()) if self._rotation % 180 else (r.width(), r.height())
-        vw = max(1, self.viewport().width() - 4)
-        vh = max(1, self.viewport().height() - 4)
-        self._zoom = max(1e-3, min(vw / w, vh / h))
-        self._apply_view_transform()
-        self.centerOn(r.center())
+        if self._image_shape:
+            self.fitInView(self.scene().sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
-    def zoom(self, factor: float, anchor: Optional[QPointF] = None) -> None:
-        new = self._zoom * factor
-        if 0.02 < new < 80:
+    def zoom(self, factor: float) -> None:
+        current = self.transform().m11()
+        if 0.05 < current * factor < 80:
             self._auto_fit = False
-            self._zoom = new
-            self._apply_view_transform(anchor)
-
-    def actual_size(self) -> None:
-        """1 : 1 — one image pixel per screen pixel."""
-        if not self._image_shape:
-            return
-        self._auto_fit = False
-        self._zoom = 1.0
-        self._apply_view_transform()
-        self.centerOn(self._image_rect.center())
-
-    def rotate_view(self, degrees: int) -> None:
-        self._rotation = (self._rotation + int(degrees)) % 360
-        if self._auto_fit:
-            self.fit()
-        else:
-            self._apply_view_transform()
-
-    def flip_view(self) -> None:
-        self._flip_h = not self._flip_h
-        if self._auto_fit:
-            self.fit()
-        else:
-            self._apply_view_transform()
-
-    def move_image(self, dx: float, dy: float) -> None:
-        """Move the image by (dx, dy) screen pixels inside the pane."""
-        self._auto_fit = False
-        h, v = self.horizontalScrollBar(), self.verticalScrollBar()
-        h.setValue(int(h.value() - dx))
-        v.setValue(int(v.value() - dy))
-
-    def reset_view(self) -> None:
-        self._rotation, self._flip_h = 0, False
-        self.fit()
+            self.scale(factor, factor)
 
     # ---- tools -----------------------------------------------------------------
     def set_tool(self, tool: str) -> None:
@@ -2104,21 +1907,6 @@ class ImageCanvas(QGraphicsView):
             self.remove_measurement(mid)
         self.cancel_measurement()
 
-    def set_measurements(self, measurements: Sequence[Measurement]) -> None:
-        """Replace all measurements, keeping their numbers (used by Undo / Redo)."""
-        self.clear_measurements()
-        for m in sorted(measurements, key=lambda x: x.id):
-            self._next_id = m.id
-            self.add_measurement(m.p1, m.p2, m.slice_index)
-        self._next_id = max([1] + [m.id + 1 for m in measurements])
-
-    def set_orientation(self, rotation: int, flip_h: bool) -> None:
-        self._rotation, self._flip_h = int(rotation) % 360, bool(flip_h)
-        if self._auto_fit:
-            self.fit()
-        else:
-            self._apply_view_transform()
-
     def highlight_measurement(self, mid: Optional[int]) -> None:
         for k, items in self._items_by_measurement.items():
             line = items[0]
@@ -2138,7 +1926,6 @@ class ImageCanvas(QGraphicsView):
 
     # ---- events ------------------------------------------------------------------------
     def mousePressEvent(self, event) -> None:
-        self.activated.emit()
         pos = event.position()
         if event.button() == Qt.MouseButton.RightButton or \
                 (event.button() == Qt.MouseButton.LeftButton and self._tool == Tool.WINDOW):
@@ -2202,11 +1989,10 @@ class ImageCanvas(QGraphicsView):
             self.fit()
 
     def wheelEvent(self, event) -> None:
-        self.activated.emit()
         mods = event.modifiers()
         dy = event.angleDelta().y()
         if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
-            self.zoom(1.0015 ** dy, event.position())
+            self.zoom(1.0015 ** dy)
             event.accept()
             return
         # Accumulate small trackpad deltas so one "notch" (120) = one slice.
@@ -2221,8 +2007,7 @@ class ImageCanvas(QGraphicsView):
         # macOS trackpad pinch-to-zoom arrives as a native gesture.
         if event.type() == QEvent.Type.NativeGesture and \
                 event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
-            self.activated.emit()
-            self.zoom(1.0 + event.value(), event.position())
+            self.zoom(1.0 + event.value())
             return True
         return super().viewportEvent(event)
 
@@ -2231,126 +2016,6 @@ class ImageCanvas(QGraphicsView):
             self.cancel_measurement()
             return
         super().keyPressEvent(event)
-
-
-# ---- image pane (several side by side) ---------------------------------------------
-
-MAX_PANES = 4
-
-
-class ViewerPane(QFrame):
-    """One image pane: a header (number, series menu, move / enlarge / close)
-    above its own ImageCanvas.
-
-    Every pane keeps its OWN series, slice, window/level, zoom/rotation,
-    segmentation and measurements. The sidebar, menus, printing and the 3D
-    view always act on the ACTIVE pane (blue border) — click a pane to make it
-    active.
-    """
-
-    activated = pyqtSignal(object)            # this pane
-    seriesChosen = pyqtSignal(object, int)    # pane, index into MainWindow.series_list
-    moveRequested = pyqtSignal(object, int)   # pane, -1 = left/up, +1 = right/down
-    closeRequested = pyqtSignal(object)
-    focusToggled = pyqtSignal(object, bool)   # enlarge this pane (hide the others)
-    rotateRequested = pyqtSignal(object, int) # pane, -90 / +90
-
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("pane")
-        self.setProperty("active", False)
-        self.setMinimumSize(140, 140)
-        # ---- per-pane viewing state ----
-        self.volume: Optional[DicomVolume] = None
-        self.series_index = -1
-        self.slice_index = 0
-        self.window_center = 0.0
-        self.window_width = 1.0
-        self.invert = False
-        self.preset_index = 0
-        self.segmentation: Optional[np.ndarray] = None
-        self.otsu_level = 0.0
-        self.model3d: Optional[AnatomyModel] = None
-        self.structures3d: list = []
-        self.history = UndoHistory()               # Undo / Redo for this pane
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(2, 2, 2, 2)
-        lay.setSpacing(0)
-        header = QWidget()
-        header.setObjectName("paneHeader")
-        hb = QHBoxLayout(header)
-        hb.setContentsMargins(6, 3, 4, 3)
-        hb.setSpacing(3)
-        self.title = QLabel("1")
-        self.title.setObjectName("paneTitle")
-        self.series_combo = QComboBox()
-        self.series_combo.setPlaceholderText("Choose a series…")
-        self.series_combo.setToolTip("Series shown in this pane")
-        self.series_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.series_combo.setMinimumContentsLength(6)
-        self.series_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.left_btn = self._button("◀", "Move this pane left")
-        self.right_btn = self._button("▶", "Move this pane right")
-        self.focus_btn = self._button("⤢", "Enlarge this pane (hide the others) — click again to restore")
-        self.focus_btn.setCheckable(True)
-        self.close_btn = self._button("✕", "Close this pane")
-        self.rot_left_btn = self._button("⟲", "Rotate this image 90° left")
-        self.rot_right_btn = self._button("⟳", "Rotate this image 90° right")
-        hb.addWidget(self.title)
-        hb.addWidget(self.series_combo, 1)
-        for b in (self.rot_left_btn, self.rot_right_btn, self.left_btn, self.right_btn,
-                  self.focus_btn, self.close_btn):
-            hb.addWidget(b)
-        self.canvas = ImageCanvas()
-        lay.addWidget(header)
-        lay.addWidget(self.canvas, 1)
-
-        self.canvas.activated.connect(lambda: self.activated.emit(self))
-        self.series_combo.activated.connect(lambda i: self.seriesChosen.emit(self, i))
-        self.left_btn.clicked.connect(lambda: self.moveRequested.emit(self, -1))
-        self.right_btn.clicked.connect(lambda: self.moveRequested.emit(self, +1))
-        self.close_btn.clicked.connect(lambda: self.closeRequested.emit(self))
-        self.focus_btn.toggled.connect(lambda on: self.focusToggled.emit(self, on))
-        self.rot_left_btn.clicked.connect(lambda: self.rotateRequested.emit(self, -90))
-        self.rot_right_btn.clicked.connect(lambda: self.rotateRequested.emit(self, 90))
-
-    @staticmethod
-    def _button(text: str, tip: str) -> QToolButton:
-        b = QToolButton()
-        b.setText(text)
-        b.setToolTip(tip)
-        b.setObjectName("paneBtn")
-        return b
-
-    def mousePressEvent(self, event) -> None:      # clicks on the header
-        self.activated.emit(self)
-        super().mousePressEvent(event)
-
-    def set_active(self, on: bool) -> None:
-        self.setProperty("active", bool(on))
-        self.style().unpolish(self)                # re-read the [active="true"] style
-        self.style().polish(self)
-        self.update()
-
-    def set_position(self, index: int, count: int, vertical: bool) -> None:
-        self.title.setText(str(index + 1))
-        self.left_btn.setText("▲" if vertical else "◀")
-        self.right_btn.setText("▼" if vertical else "▶")
-        self.left_btn.setToolTip("Move this pane up" if vertical else "Move this pane left")
-        self.right_btn.setToolTip("Move this pane down" if vertical else "Move this pane right")
-        self.left_btn.setEnabled(index > 0)
-        self.right_btn.setEnabled(index < count - 1)
-        self.close_btn.setEnabled(count > 1)
-        self.focus_btn.setEnabled(count > 1)
-
-    def set_series(self, labels: Sequence[str], index: int) -> None:
-        c = self.series_combo
-        c.blockSignals(True)
-        c.clear()
-        c.addItems(list(labels))
-        c.setCurrentIndex(index if 0 <= index < len(labels) else -1)
-        c.blockSignals(False)
 
 
 # ---- sidebar -------------------------------------------------------------------
@@ -2385,8 +2050,7 @@ class ControlPanel(QWidget):
         lay.setContentsMargins(14, 14, 14, 14)
         lay.setSpacing(12)
 
-        title = QLabel(f"DICOM Viewer  {APP_VERSION}")
-        title.setToolTip(f"Version {APP_VERSION} — check this to be sure you run the newest file")
+        title = QLabel("DICOM Viewer")
         title.setObjectName("title")
         lay.addWidget(title)
 
@@ -2397,14 +2061,6 @@ class ControlPanel(QWidget):
         row.addWidget(self.open_file_btn)
         row.addWidget(self.open_folder_btn)
         lay.addLayout(row)
-        self.add_image_btn = QPushButton("＋  Add image (new pane)…")
-        self.add_image_btn.setObjectName("addBtn")
-        self.add_image_btn.setToolTip("Open another DICOM file or folder next to the current one")
-        add_menu = QMenu(self.add_image_btn)
-        self.add_files_action = add_menu.addAction("DICOM file(s)…")
-        self.add_folder_action = add_menu.addAction("DICOM folder (whole series)…")
-        self.add_image_btn.setMenu(add_menu)
-        lay.addWidget(self.add_image_btn)
         self.series_combo = QComboBox()
         self.series_combo.setToolTip("Series found in the opened files/folder")
         self.series_combo.setEnabled(False)
@@ -2422,24 +2078,14 @@ class ControlPanel(QWidget):
         self.progress.setFixedHeight(6)
         lay.addWidget(self.progress)
 
-        # Tools — the mouse pans by default; measuring starts only with this button
+        # Tools
         tools = QGroupBox("Tools")
-        tv = QVBoxLayout(tools)
-        tv.setSpacing(8)
-        self.measure_btn = QPushButton("📏  Start measuring")
-        self.measure_btn.setObjectName("measureBtn")
-        self.measure_btn.setCheckable(True)
-        self.measure_btn.setToolTip("Turn measuring on, then click two points on the image (M).\n"
-                                    "Click again or press Esc to stop.")
-        tv.addWidget(self.measure_btn)
-        tl = QHBoxLayout()
-        drag_lbl = QLabel("Mouse drag")
-        drag_lbl.setObjectName("metaKey")
-        tl.addWidget(drag_lbl)
+        tl = QHBoxLayout(tools)
         self.tool_group = QButtonGroup(self)
         self.tool_buttons: dict[str, QToolButton] = {}
-        for tool, label, tip in ((Tool.PAN, "Pan", "Drag to move the image  (P)"),
-                                 (Tool.WINDOW, "W / L", "Drag to change brightness / contrast  (W)")):
+        for tool, label, tip in ((Tool.MEASURE, "Measure", "Two clicks → distance in mm  (M)"),
+                                 (Tool.PAN, "Pan", "Drag to pan  (P)"),
+                                 (Tool.WINDOW, "W / L", "Drag to adjust window/level  (W)")):
             b = QToolButton()
             b.setText(label)
             b.setToolTip(tip)
@@ -2448,90 +2094,8 @@ class ControlPanel(QWidget):
             self.tool_group.addButton(b)
             self.tool_buttons[tool] = b
             tl.addWidget(b)
-        self.tool_buttons[Tool.PAN].setChecked(True)
-        tv.addLayout(tl)
-        ur = QHBoxLayout()
-        self.undo_btn = QPushButton("↶  Undo")
-        self.undo_btn.setToolTip("Take back the last change in this pane  (" + _sc("⌘Z", "Ctrl+Z") + ")")
-        self.redo_btn = QPushButton("↷  Redo")
-        self.redo_btn.setToolTip("Do it again  (" + _sc("⇧⌘Z", "Ctrl+Shift+Z") + ")")
-        for b in (self.undo_btn, self.redo_btn):
-            b.setEnabled(False)
-            ur.addWidget(b)
-        tv.addLayout(ur)
+        self.tool_buttons[Tool.MEASURE].setChecked(True)
         lay.addWidget(tools)
-
-        # Zoom & orientation — act on the active pane
-        vg = QGroupBox("Zoom & Orientation")
-        grid = QGridLayout(vg)
-        grid.setSpacing(6)
-
-        def tb(text: str, tip: str) -> QToolButton:
-            b = QToolButton()
-            b.setText(text)
-            b.setToolTip(tip)
-            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            return b
-
-        cmd = _sc("⌘", "Ctrl+")
-        self.zoom_out_btn = tb("−", f"Zoom out  ({cmd}−)")
-        self.zoom_in_btn = tb("+", f"Zoom in  ({cmd}+)")
-        self.fit_btn = tb("Fit", "Fit the whole image in the pane  (F)")
-        self.actual_btn = tb("1:1", "One image pixel per screen pixel")
-        self.rot_left_btn = tb("⟲ 90°", "Rotate left  ([)")
-        self.rot_right_btn = tb("⟳ 90°", "Rotate right  (])")
-        self.flip_btn = tb("⇋ Flip", "Mirror left ↔ right  (H)")
-        self.reset_view_btn = tb("Reset", f"Undo zoom, rotation and mirroring  ({cmd}0)")
-        self.move_buttons = {
-            (-1, 0): tb("◀", "Move the image left  (Shift+←)"),
-            (0, -1): tb("▲", "Move the image up  (Shift+↑)"),
-            (0, 1): tb("▼", "Move the image down  (Shift+↓)"),
-            (1, 0): tb("▶", "Move the image right  (Shift+→)"),
-        }
-        for col, b in enumerate((self.zoom_out_btn, self.zoom_in_btn, self.fit_btn, self.actual_btn)):
-            grid.addWidget(b, 0, col)
-        for col, b in enumerate((self.rot_left_btn, self.rot_right_btn, self.flip_btn, self.reset_view_btn)):
-            grid.addWidget(b, 1, col)
-        for col, b in enumerate(self.move_buttons.values()):
-            grid.addWidget(b, 2, col)
-        lay.addWidget(vg)
-
-        # Layout — several series side by side
-        lg = QGroupBox("Layout")
-        lgl = QVBoxLayout(lg)
-        row = QHBoxLayout()
-        panes_lbl = QLabel("Panes")
-        panes_lbl.setObjectName("metaKey")
-        row.addWidget(panes_lbl)
-        self.pane_count_group = QButtonGroup(self)
-        self.pane_count_buttons: dict[int, QToolButton] = {}
-        for n in range(1, MAX_PANES + 1):
-            b = QToolButton()
-            b.setText(str(n))
-            b.setCheckable(True)
-            b.setToolTip(f"Show {n} image pane{'s' if n > 1 else ''}")
-            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            self.pane_count_group.addButton(b)
-            self.pane_count_buttons[n] = b
-            row.addWidget(b)
-        self.pane_count_buttons[1].setChecked(True)
-        lgl.addLayout(row)
-        row2 = QHBoxLayout()
-        self.arrange_combo = QComboBox()
-        self.arrange_combo.addItems(["Side by side", "Stacked (top / bottom)"])
-        self.equal_btn = QPushButton("Equal sizes")
-        row2.addWidget(self.arrange_combo, 1)
-        row2.addWidget(self.equal_btn)
-        lgl.addLayout(row2)
-        self.sync_scroll_check = QCheckBox("Sync scrolling (all panes move together)")
-        lgl.addWidget(self.sync_scroll_check)
-        layout_hint = QLabel("Click a pane to control it from this sidebar. Choose its series in the "
-                             "pane's own menu; ◀ ▶ swap panes, drag the divider to resize, "
-                             "⤢ enlarges one pane.")
-        layout_hint.setObjectName("metaKey")
-        layout_hint.setWordWrap(True)
-        lgl.addWidget(layout_hint)
-        lay.addWidget(lg)
 
         # Slice
         sl = QGroupBox("Slice")
@@ -2598,7 +2162,7 @@ class ControlPanel(QWidget):
         self.print_all_check.setToolTip("One page per measured slice (otherwise only the current slice)")
         row = QHBoxLayout()
         self.print_btn = QPushButton("Print…")
-        self.print_btn.setToolTip("Print the image with its measurements  (" + _sc("⌘P", "Ctrl+P") + ")")
+        self.print_btn.setToolTip("Print the image with its measurements  (⌘P)")
         self.preview_btn = QPushButton("Preview…")
         self.pdf_btn = QPushButton("Save PDF…")
         for b in (self.print_btn, self.preview_btn, self.pdf_btn):
@@ -3930,12 +3494,6 @@ class Worker(QRunnable):
             self.signals.finished.emit(result)
 
 
-def _pane_attr(name: str) -> property:
-    """A MainWindow attribute that reads/writes the same attribute of the active pane."""
-    return property(lambda self: getattr(self.active, name),
-                    lambda self, value: setattr(self.active, name, value))
-
-
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -3944,36 +3502,28 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.setUnifiedTitleAndToolBarOnMac(True)
 
-        self.series_list: list[SeriesInfo] = []     # every series found so far (all opened folders)
+        self.volume: Optional[DicomVolume] = None
+        self.series_list: list[SeriesInfo] = []
+        self._otsu_level = 0.0
+        self.segmentation: Optional[np.ndarray] = None
         self.backends: list[SegmentationBackend] = []
+        self.slice_index = 0
+        self.window_center = 0.0
+        self.window_width = 1.0
+        self.invert = False
         self._busy = False
         self._workers: set[Worker] = set()  # keep references alive while running
         self._printer: Optional[QPrinter] = None  # reused so paper/orientation choices stick
-        self._load_queue: list[tuple] = []        # (pane, series index) waiting for the loader
-        self._building3d: set[int] = set()         # id(volume) of 3D models being built
-        self._measuring = False                    # the "Start measuring" button
-        self._nav_tool = Tool.PAN                  # what a mouse drag does when not measuring
-        self._smooth = True
-        self._annotations_on = True
-        self._model3d_token = 0
-        self._restoring = False                    # True while Undo/Redo restores a state
 
+        self.canvas = ImageCanvas()
         self.panel = ControlPanel()
         self.viewer3d = Viewer3D()
+        self._model3d: Optional[AnatomyModel] = None
+        self._model3d_token = 0
 
-        # [ sidebar | [ image panes | 3D viewer ] ]
-        self.pane_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.pane_splitter.setHandleWidth(6)
-        self.pane_splitter.setChildrenCollapsible(False)
-        self.panes: list[ViewerPane] = []
-        first = self._new_pane()
-        self.panes.append(first)
-        self.pane_splitter.addWidget(first)
-        self.active: ViewerPane = first
-        first.set_active(True)
-
+        # [ sidebar | [ 2D canvas | 3D viewer ] ]
         self.view_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.view_splitter.addWidget(self.pane_splitter)
+        self.view_splitter.addWidget(self.canvas)
         self.view_splitter.addWidget(self.viewer3d)
         self.view_splitter.setHandleWidth(2)
         self.view_splitter.setSizes([700, 700])
@@ -3984,312 +3534,13 @@ class MainWindow(QMainWindow):
         splitter.setSizes([300, 1300])
         splitter.setHandleWidth(1)
         self.setCentralWidget(splitter)
-        self._renumber_panes()
+
 
         self._build_menus()
         self._connect()
         self.register_backend(ThresholdBackend())
         self.set_layout("2d")             # 3D is started by start_3d() once the window is up
         self.statusBar().showMessage("Ready")
-
-    # ---- the ACTIVE pane's state ----------------------------------------------------
-    # The sidebar, menus, printing, export and 3D view all work on the active pane;
-    # these properties make `self.volume`, `self.slice_index`, … refer to it.
-    canvas = property(lambda self: self.active.canvas)
-    volume = _pane_attr("volume")
-    slice_index = _pane_attr("slice_index")
-    window_center = _pane_attr("window_center")
-    window_width = _pane_attr("window_width")
-    invert = _pane_attr("invert")
-    segmentation = _pane_attr("segmentation")
-    _otsu_level = _pane_attr("otsu_level")
-    _model3d = _pane_attr("model3d")
-
-    # ---- panes ----------------------------------------------------------------------------
-    def _new_pane(self) -> ViewerPane:
-        pane = ViewerPane()
-        c = pane.canvas
-        c.sliceChangeRequested.connect(lambda step, p=pane: self._pane_step(p, step))
-        c.windowDragged.connect(lambda dc, dw, p=pane: self._pane_window_drag(p, dc, dw))
-        c.measurementAdded.connect(lambda m, p=pane: self._pane_measurement(p, m))
-        c.cursorInfo.connect(lambda text: self.statusBar().showMessage(text))
-        pane.activated.connect(self.set_active)
-        pane.seriesChosen.connect(lambda p, i: self.load_series(i, p))
-        pane.moveRequested.connect(self._move_pane)
-        pane.closeRequested.connect(self._close_pane)
-        pane.focusToggled.connect(self._focus_pane)
-        pane.rotateRequested.connect(self._pane_rotate)
-        c.set_tool(self._current_tool())
-        c.set_smooth(self._smooth)
-        c.show_annotations = self._annotations_on
-        pane.set_series(self._series_labels(), -1)
-        if self.panes:
-            c.hint.setText("Choose a series in the menu above\nor open a file / folder")
-        return pane
-
-    def set_active(self, pane: ViewerPane, sync: bool = True) -> None:
-        """Make `pane` the one the sidebar / menus / 3D view control."""
-        if pane is self.active or pane not in self.panes:
-            return
-        self.active.canvas.cancel_measurement()
-        self.active.set_active(False)
-        self.active = pane
-        pane.set_active(True)
-        if sync:
-            self._sync_panel_to_active()
-            self._show_active_in_3d()
-
-    def _renumber_panes(self) -> None:
-        vertical = self.pane_splitter.orientation() == Qt.Orientation.Vertical
-        for i, pane in enumerate(self.panes):
-            pane.set_position(i, len(self.panes), vertical)
-        btn = self.panel.pane_count_buttons.get(len(self.panes))
-        if btn is not None:
-            btn.setChecked(True)
-        self._update_title()
-
-    def add_pane(self, auto_load: bool = True) -> Optional[ViewerPane]:
-        """Add an empty pane on the right; fill it with a series not shown yet."""
-        if len(self.panes) >= MAX_PANES:
-            return None
-        pane = self._new_pane()
-        self.panes.append(pane)
-        self.pane_splitter.addWidget(pane)
-        self._renumber_panes()
-        self.equalize_panes()
-        if auto_load and self.series_list:
-            shown = {p.series_index for p in self.panes}
-            free = [i for i in range(len(self.series_list)) if i not in shown]
-            self.load_series(free[0] if free else max(self.active.series_index, 0), pane)
-        return pane
-
-    def set_pane_count(self, n: int) -> None:
-        n = max(1, min(MAX_PANES, int(n)))
-        self._unfocus_all()
-        while len(self.panes) < n:
-            self.add_pane()
-        while len(self.panes) > n:
-            self._close_pane(self.panes[-1])
-        self.equalize_panes()
-
-    def _close_pane(self, pane: ViewerPane) -> None:
-        if len(self.panes) <= 1 or pane not in self.panes:
-            return
-        i = self.panes.index(pane)
-        if pane is self.active:
-            self.set_active(self.panes[i - 1] if i > 0 else self.panes[1])
-        self._load_queue = [(p, k) for p, k in self._load_queue if p is not pane]
-        self.panes.remove(pane)
-        pane.hide()
-        pane.setParent(None)
-        pane.deleteLater()
-        self._unfocus_all()
-        self._renumber_panes()
-
-    def _move_pane(self, pane: ViewerPane, direction: int) -> None:
-        """Swap a pane with its neighbour (left/right, or up/down when stacked)."""
-        i = self.panes.index(pane)
-        j = i + direction
-        if not 0 <= j < len(self.panes):
-            return
-        sizes = self.pane_splitter.sizes()
-        self.panes[i], self.panes[j] = self.panes[j], self.panes[i]
-        self.pane_splitter.insertWidget(j, pane)          # moves the widget
-        sizes[i], sizes[j] = sizes[j], sizes[i]
-        self.pane_splitter.setSizes(sizes)
-        self._renumber_panes()
-        self.set_active(pane)
-
-    def _focus_pane(self, pane: ViewerPane, on: bool) -> None:
-        """⤢: show only this pane; click again to bring the others back."""
-        for p in self.panes:
-            p.setVisible((not on) or p is pane)
-            if p is not pane:
-                p.focus_btn.blockSignals(True)
-                p.focus_btn.setChecked(False)
-                p.focus_btn.blockSignals(False)
-        self.set_active(pane)
-
-    def _unfocus_all(self) -> None:
-        for p in self.panes:
-            p.setVisible(True)
-            p.focus_btn.blockSignals(True)
-            p.focus_btn.setChecked(False)
-            p.focus_btn.blockSignals(False)
-
-    def equalize_panes(self) -> None:
-        n = len(self.panes)
-        total = sum(self.pane_splitter.sizes()) or 1000 * n
-        self.pane_splitter.setSizes([total // n] * n)
-
-    def set_pane_orientation(self, vertical: bool) -> None:
-        self.pane_splitter.setOrientation(Qt.Orientation.Vertical if vertical else Qt.Orientation.Horizontal)
-        self._renumber_panes()
-        self.equalize_panes()
-
-    def _pane_step(self, pane: ViewerPane, step: int) -> None:
-        self.set_active(pane)
-        self.step_slice(step)
-
-    def _pane_window_drag(self, pane: ViewerPane, d_center: float, d_width: float) -> None:
-        self.set_active(pane)
-        self._window_dragged(d_center, d_width)
-
-    def _pane_measurement(self, pane: ViewerPane, m: Measurement) -> None:
-        if pane is not self.active:
-            self.set_active(pane)        # rebuilds the list, which already contains m
-            self._remember(f"Add measurement #{m.id}", exclude_id=m.id)
-        else:
-            self._measurement_added(m)
-
-    def _pane_rotate(self, pane: ViewerPane, degrees: int) -> None:
-        self.set_active(pane)
-        self.rotate_active(degrees)
-
-    def _series_labels(self) -> list[str]:
-        return [info.label for info in self.series_list]
-
-    def _refresh_series_menus(self) -> None:
-        labels = self._series_labels()
-        combo = self.panel.series_combo
-        combo.blockSignals(True)
-        combo.clear()
-        combo.addItems(labels)
-        combo.setCurrentIndex(self.active.series_index if 0 <= self.active.series_index < len(labels) else -1)
-        combo.setEnabled(bool(labels))
-        combo.blockSignals(False)
-        for pane in self.panes:
-            pane.set_series(labels, pane.series_index)
-
-    def _update_title(self) -> None:
-        v = self.active.volume
-        title = "DICOM Viewer"
-        if v is not None:
-            title = f"DICOM Viewer — {v.modality} {v.metadata.get('Series', '') or ''}".strip(" —")
-        if len(self.panes) > 1:
-            title += f"   ·   pane {self.panes.index(self.active) + 1} of {len(self.panes)}"
-        self.setWindowTitle(title)
-
-    # ---- undo / redo ------------------------------------------------------------------------
-    def _capture(self, pane: ViewerPane, label: str, exclude_id: Optional[int] = None) -> ViewState:
-        c = pane.canvas
-        return ViewState(label=label, window=(pane.window_center, pane.window_width), invert=pane.invert,
-                         preset_index=pane.preset_index, rotation=c._rotation, flip_h=c._flip_h,
-                         measurements=[dc_replace(m) for m in c.measurements() if m.id != exclude_id])
-
-    def _remember(self, label: str, key: Optional[str] = None, exclude_id: Optional[int] = None,
-                  pane: Optional[ViewerPane] = None) -> None:
-        """Save the pane's state BEFORE a change, so Undo can bring it back."""
-        pane = pane if pane is not None else self.active
-        if self._restoring or pane.volume is None:
-            return
-        pane.history.push(self._capture(pane, label, exclude_id), key)
-        self._update_undo_buttons()
-
-    def _update_undo_buttons(self) -> None:
-        h, p = self.active.history, self.panel
-        p.undo_btn.setEnabled(h.can_undo)
-        p.redo_btn.setEnabled(h.can_redo)
-        p.undo_btn.setToolTip(("Undo: " + h.undo_stack[-1].label if h.can_undo else "Nothing to undo")
-                              + "  (" + _sc("⌘Z", "Ctrl+Z") + ")")
-        p.redo_btn.setToolTip(("Redo: " + h.redo_stack[-1].label if h.can_redo else "Nothing to redo")
-                              + "  (" + _sc("⇧⌘Z", "Ctrl+Shift+Z") + ")")
-
-    def undo(self) -> None:
-        self._step_history(undo=True)
-
-    def redo(self) -> None:
-        self._step_history(undo=False)
-
-    def _step_history(self, undo: bool) -> None:
-        pane = self.active
-        if pane.volume is None:
-            return
-        current = self._capture(pane, "")
-        state = pane.history.take_undo(current) if undo else pane.history.take_redo(current)
-        if state is None:
-            self.statusBar().showMessage("Nothing to undo" if undo else "Nothing to redo", 3000)
-            return
-        pane.canvas.cancel_measurement()
-        self._restoring = True
-        try:
-            pane.invert = state.invert
-            pane.preset_index = state.preset_index
-            pane.canvas.set_orientation(state.rotation, state.flip_h)
-            pane.canvas.set_measurements(state.measurements)
-            self._sync_panel_to_active()                  # list, invert box, preset, buttons
-            self.set_window(*state.window, remember=False)  # also redraws
-        finally:
-            self._restoring = False
-        self._sync_3d_measurements()
-        self._update_undo_buttons()
-        self.statusBar().showMessage(("Undone: " if undo else "Redone: ") + state.label, 5000)
-
-    # ---- rotate / mirror (undoable) ----------------------------------------------------------
-    def rotate_active(self, degrees: int) -> None:
-        if self.volume is None:
-            self.statusBar().showMessage("Open an image first", 3000)
-            return
-        self._remember("Rotate " + ("left" if degrees < 0 else "right"))
-        self.canvas.rotate_view(degrees)
-        self.statusBar().showMessage(f"Pane {self.panes.index(self.active) + 1} rotated to "
-                                     f"{self.canvas._rotation}°", 3000)
-
-    def flip_active(self) -> None:
-        if self.volume is None:
-            return
-        self._remember("Mirror")
-        self.canvas.flip_view()
-
-    def reset_view_active(self) -> None:
-        if self.volume is None:
-            return
-        if self.canvas._rotation or self.canvas._flip_h:
-            self._remember("Reset rotation / mirroring")
-        self.canvas.reset_view()
-
-    # ---- add another image in a new pane --------------------------------------------------------
-    def add_image_dialog(self, folder: bool) -> None:
-        if folder:
-            d = QFileDialog.getExistingDirectory(self, "Add DICOM folder", os.path.expanduser("~"))
-            paths = [d] if d else []
-        else:
-            paths, _ = QFileDialog.getOpenFileNames(
-                self, "Add DICOM file(s)", os.path.expanduser("~"),
-                "DICOM (*.dcm *.DCM *.dicom *.ima *.IMA);;All files (*)")
-        if paths:
-            self.add_paths_in_new_pane(paths)
-
-    def add_paths_in_new_pane(self, paths: list[str]) -> None:
-        """Open files/folders in a NEW pane (or the active pane if it is still empty)."""
-        if self._busy:
-            self.statusBar().showMessage("Still loading — try again in a moment", 4000)
-            return
-        self._unfocus_all()
-        if self.active.volume is None:
-            target = self.active
-        else:
-            target = self.add_pane(auto_load=False)
-            if target is None:
-                target = self.active
-                QMessageBox.information(
-                    self, "Add image", f"All {MAX_PANES} panes are in use, so the new image replaces "
-                    f"pane {self.panes.index(target) + 1}. Close a pane (✕) to keep all images.")
-        self.set_active(target)
-        self.load_paths(paths)
-
-    # ---- view actions (active pane) ------------------------------------------------------
-    def _render_all(self) -> None:
-        for pane in self.panes:
-            if pane is self.active:
-                self.render()
-            else:
-                self._render_pane(pane)
-
-    def _set_smooth(self, on: bool) -> None:
-        self._smooth = bool(on)
-        for pane in self.panes:
-            pane.canvas.set_smooth(self._smooth)
 
     # ---- extensibility -----------------------------------------------------------
     def register_backend(self, backend: SegmentationBackend) -> None:
@@ -4303,8 +3554,6 @@ class MainWindow(QMainWindow):
         file_menu = mb.addMenu("&File")
         self._add_action(file_menu, "Open File…", self.open_file_dialog, QKeySequence.StandardKey.Open)
         self._add_action(file_menu, "Open Folder…", self.open_folder_dialog, "Ctrl+Shift+O")
-        self._add_action(file_menu, "Add Image in New Pane…", lambda: self.add_image_dialog(False), "Ctrl+N")
-        self._add_action(file_menu, "Add Folder in New Pane…", lambda: self.add_image_dialog(True), "Ctrl+Shift+N")
         file_menu.addSeparator()
         self._add_action(file_menu, "Export Volume (.npz)…", self.export_volume)
         self._add_action(file_menu, "Export Measurements (.json)…", self.export_measurements)
@@ -4315,33 +3564,12 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         self._add_action(file_menu, "Export 3D Model (.glb)…", self.export_3d_model, "Ctrl+E")
 
-        edit = mb.addMenu("&Edit")
-        self._add_action(edit, "Undo", self.undo, QKeySequence.StandardKey.Undo)
-        self._add_action(edit, "Redo", self.redo, QKeySequence.StandardKey.Redo)
-
         view = mb.addMenu("&View")
-        self._add_action(view, "Fit to Window", lambda: self.canvas.fit(), "F")
+        self._add_action(view, "Fit to Window", self.canvas.fit, "F")
         self._add_action(view, "Zoom In", lambda: self.canvas.zoom(1.25), QKeySequence.StandardKey.ZoomIn)
         self._add_action(view, "Zoom Out", lambda: self.canvas.zoom(0.8), QKeySequence.StandardKey.ZoomOut)
-        self._add_action(view, "Actual Size (1:1)", lambda: self.canvas.actual_size())
-        self._add_action(view, "Rotate Left 90°", lambda: self.rotate_active(-90), "[")
-        self._add_action(view, "Rotate Right 90°", lambda: self.rotate_active(90), "]")
-        self._add_action(view, "Mirror Left ↔ Right", lambda: self.flip_active(), "H")
-        self._add_action(view, "Reset Zoom / Rotation", lambda: self.reset_view_active(), "Ctrl+0")
-        step = 60
-        self._add_action(view, "Move Image Left", lambda: self.canvas.move_image(-step, 0), "Shift+Left")
-        self._add_action(view, "Move Image Right", lambda: self.canvas.move_image(step, 0), "Shift+Right")
-        self._add_action(view, "Move Image Up", lambda: self.canvas.move_image(0, -step), "Shift+Up")
-        self._add_action(view, "Move Image Down", lambda: self.canvas.move_image(0, step), "Shift+Down")
         view.addSeparator()
-        panes_menu = view.addMenu("Image Panes")
-        for n in range(1, MAX_PANES + 1):
-            self._add_action(panes_menu, f"{n} Pane{'s' if n > 1 else ''}",
-                             lambda _=False, k=n: self.set_pane_count(k), f"Ctrl+Alt+{n}")
-        panes_menu.addSeparator()
-        self._add_action(panes_menu, "Equal Sizes", self.equalize_panes)
-        view.addSeparator()
-        smooth = self._add_action(view, "Smooth Interpolation", self._set_smooth, "S")
+        smooth = self._add_action(view, "Smooth Interpolation", self.canvas.set_smooth, "S")
         smooth.setCheckable(True)
         smooth.setChecked(True)
         overlay = self._add_action(view, "Show Image Annotations", self._toggle_annotations, "I")
@@ -4357,11 +3585,11 @@ class MainWindow(QMainWindow):
         self._add_action(view, "Previous Slice", lambda: self.step_slice(-1), ["Up", "Left"])
 
         tools = mb.addMenu("&Tools")
-        self._add_action(tools, "Start / Stop Measuring", self.toggle_measuring, "M")
+        self._add_action(tools, "Measure", lambda: self._select_tool(Tool.MEASURE), "M")
         self._add_action(tools, "Pan", lambda: self._select_tool(Tool.PAN), "P")
         self._add_action(tools, "Window / Level", lambda: self._select_tool(Tool.WINDOW), "W")
         tools.addSeparator()
-        self._add_action(tools, "Cancel / Stop Measuring", self._escape, "Esc")
+        self._add_action(tools, "Cancel Measurement", self.canvas.cancel_measurement, "Esc")
         self._add_action(tools, "Delete Selected Measurement", self.delete_selected_measurements,
                          ["Backspace", "Delete"])
 
@@ -4376,31 +3604,12 @@ class MainWindow(QMainWindow):
         return act
 
     def _connect(self) -> None:
-        p = self.panel
+        p, c = self.panel, self.canvas
         p.open_file_btn.clicked.connect(self.open_file_dialog)
         p.open_folder_btn.clicked.connect(self.open_folder_dialog)
         for tool, btn in p.tool_buttons.items():
             btn.clicked.connect(lambda _=False, t=tool: self._select_tool(t))
-        p.series_combo.activated.connect(lambda i: self.load_series(i, self.active))
-        p.measure_btn.toggled.connect(self.set_measuring)
-        p.zoom_out_btn.clicked.connect(lambda: self.canvas.zoom(0.8))
-        p.zoom_in_btn.clicked.connect(lambda: self.canvas.zoom(1.25))
-        p.fit_btn.clicked.connect(lambda: self.canvas.fit())
-        p.actual_btn.clicked.connect(lambda: self.canvas.actual_size())
-        p.rot_left_btn.clicked.connect(lambda: self.rotate_active(-90))
-        p.rot_right_btn.clicked.connect(lambda: self.rotate_active(90))
-        p.flip_btn.clicked.connect(lambda: self.flip_active())
-        p.reset_view_btn.clicked.connect(lambda: self.reset_view_active())
-        for (dx, dy), b in p.move_buttons.items():
-            b.clicked.connect(lambda _=False, x=dx, y=dy: self.canvas.move_image(60 * x, 60 * y))
-        for n, b in p.pane_count_buttons.items():
-            b.clicked.connect(lambda _=False, k=n: self.set_pane_count(k))
-        p.arrange_combo.currentIndexChanged.connect(lambda i: self.set_pane_orientation(i == 1))
-        p.equal_btn.clicked.connect(self.equalize_panes)
-        p.undo_btn.clicked.connect(self.undo)
-        p.redo_btn.clicked.connect(self.redo)
-        p.add_files_action.triggered.connect(lambda: self.add_image_dialog(False))
-        p.add_folder_action.triggered.connect(lambda: self.add_image_dialog(True))
+        p.series_combo.currentIndexChanged.connect(self.load_series)
         p.slice_slider.valueChanged.connect(self.set_slice)
         p.preset_combo.currentTextChanged.connect(self.apply_preset)
         p.center_spin.valueChanged.connect(lambda v: self.set_window(v, self.window_width))
@@ -4422,8 +3631,14 @@ class MainWindow(QMainWindow):
         self._glb_style_changed()
         self.viewer3d.message.connect(lambda s: self.statusBar().showMessage(s, 6000))
         self.viewer3d.brightRequested.connect(self._compute_bright_regions)
-        p.overlay_check.toggled.connect(lambda _: self._render_all())
-        p.opacity_slider.valueChanged.connect(lambda _: self._render_all())
+        p.overlay_check.toggled.connect(lambda _: self.render())
+        p.opacity_slider.valueChanged.connect(lambda _: self.render())
+
+        c.sliceChangeRequested.connect(self.step_slice)
+        c.windowDragged.connect(self._window_dragged)
+        c.measurementAdded.connect(self._measurement_added)
+        c.cursorInfo.connect(lambda s: self.statusBar().showMessage(s))
+        c.set_tool(Tool.MEASURE)
 
     # ---- loading --------------------------------------------------------------------
     def open_file_dialog(self) -> None:
@@ -4452,79 +3667,45 @@ class MainWindow(QMainWindow):
                                 self._on_scanned, "Could not read DICOM")
 
     def _on_scanned(self, series: list[SeriesInfo]) -> None:
-        """Add the series found to the list (keeping earlier folders) and load the
-        largest new one into the active pane."""
+        """List every series found; load the one with the most images."""
         if not series:
             QMessageBox.warning(self, "No images", "No DICOM images were found in the selection.")
             return
-        known = {tuple(s.files) for s in self.series_list}
-        self.series_list.extend(s for s in series if tuple(s.files) not in known)
-        scanned = {tuple(s.files) for s in series}
-        pool = [i for i, s in enumerate(self.series_list) if tuple(s.files) in scanned]
-        self._refresh_series_menus()
-        best = max(pool, key=lambda i: self.series_list[i].n_images)
-        self.load_series(best, self.active)
+        self.series_list = series
+        combo = self.panel.series_combo
+        combo.blockSignals(True)
+        combo.clear()
+        for info in series:
+            combo.addItem(info.label)
+        best = max(range(len(series)), key=lambda i: series[i].n_images)
+        combo.setCurrentIndex(best)
+        combo.setEnabled(len(series) > 1)
+        combo.blockSignals(False)
+        self.load_series(best)
 
-    def load_series(self, index: int, pane: Optional[ViewerPane] = None) -> None:
-        """Load series_list[index] into `pane` (default: the active pane)."""
-        pane = pane if pane is not None else self.active
-        if not (0 <= index < len(self.series_list)) or pane not in self.panes:
-            return
-        if self._busy:                       # one load at a time; the rest wait in a queue
-            self._load_queue.append((pane, index))
+    def load_series(self, index: int) -> None:
+        if self._busy or not (0 <= index < len(self.series_list)):
             return
         info = self.series_list[index]
         self.statusBar().showMessage(f"Loading {info.label}…")
-        self._run_in_background(
-            lambda prog: DicomLoader.load_series(info, prog),
-            lambda vol, p=pane, i=index: self._on_volume_loaded(vol, p, i),
-            "Could not load series")
+        self._run_in_background(lambda prog: DicomLoader.load_series(info, prog),
+                                self._on_volume_loaded, "Could not load series")
 
-    def _drain_load_queue(self) -> None:
-        while self._load_queue and not self._busy:
-            pane, index = self._load_queue.pop(0)
-            if pane in self.panes:
-                self.load_series(index, pane)
-
-    def _on_volume_loaded(self, volume: DicomVolume, pane: Optional[ViewerPane] = None,
-                          series_index: Optional[int] = None) -> None:
-        pane = pane if pane in self.panes else self.active
-        self.set_active(pane, sync=False)
-        pane.volume = volume
-        if series_index is not None:
-            pane.series_index = series_index
-            pane.set_series(self._series_labels(), series_index)
-        pane.segmentation = None
-        pane.model3d = None
-        pane.structures3d = []
+    def _on_volume_loaded(self, volume: DicomVolume) -> None:
+        self.volume = volume
+        self.segmentation = None
+        self._model3d = None
         self._model3d_token += 1
         self.viewer3d.clear()
         self.viewer3d.update_measurements([])
-        pane.canvas.clear()
-        pane.canvas.hint.hide()
-        pane.slice_index = volume.num_slices // 2
-        pane.invert = volume.invert
-        pane.otsu_level = otsu_threshold(volume.voxels)
-        pane.preset_index = 0 if volume.default_window else 1   # DICOM default, else auto window
-        self.panel.iso_auto_check.setChecked(True)
-        self._sync_panel_to_active()
-        self.apply_preset(self.panel.preset_combo.currentText())   # sets the window and draws
-        pane.history.clear()                                         # a fresh series starts a fresh history
-        self._update_undo_buttons()
+        self.canvas.clear()
+        self.panel.measure_list.clear()
+        self.canvas.hint.hide()
 
-        if self.viewer3d.available and self.viewer3d.isVisible():
-            self.build_3d_model()
-        self.statusBar().showMessage(
-            f"Pane {self.panes.index(pane) + 1}: {volume.num_slices} slice(s), "
-            f"{volume.shape[2]}×{volume.shape[1]} px, "
-            f"spacing {volume.pixel_spacing[0]:.3g}×{volume.pixel_spacing[1]:.3g} mm", 8000)
-
-    def _configure_volume_widgets(self, volume: DicomVolume) -> None:
-        """Ranges, enabled states and metadata of the sidebar for the active pane's series."""
-        p = self.panel
         lo, hi = volume.value_range
         span = max(hi - lo, 1e-6)
         decimals = 0 if span > 200 else (2 if span > 2 else 4)
+        p = self.panel
         for spin in (p.center_spin, p.width_spin):
             spin.blockSignals(True)
             spin.setDecimals(decimals)
@@ -4537,89 +3718,72 @@ class MainWindow(QMainWindow):
         p.slice_slider.blockSignals(True)
         p.slice_slider.setRange(0, volume.num_slices - 1)
         p.slice_slider.setEnabled(volume.num_slices > 1)
+        p.slice_slider.setValue(volume.num_slices // 2)
         p.slice_slider.blockSignals(False)
+        self.slice_index = volume.num_slices // 2
+
+        self.invert = volume.invert
+        p.invert_check.blockSignals(True)
+        p.invert_check.setChecked(self.invert)
+        p.invert_check.blockSignals(False)
 
         p.calib_warning.setVisible(not volume.spacing_calibrated)
         p.run_seg_btn.setEnabled(bool(self.backends))
         for b in (p.print_btn, p.preview_btn, p.pdf_btn):
             b.setEnabled(True)
+        # 3D: default iso level = Otsu threshold of this series.
+        self._otsu_level = otsu_threshold(volume.voxels)
         p.iso_spin.blockSignals(True)
         p.iso_spin.setDecimals(decimals)
         p.iso_spin.setRange(lo, hi)
         p.iso_spin.setSingleStep(max(span / 200.0, 10.0 ** -decimals))
-        p.iso_spin.setValue(self.active.otsu_level)
+        p.iso_spin.setValue(self._otsu_level)
         p.iso_spin.blockSignals(False)
+        p.iso_auto_check.setChecked(True)
         can_3d = volume.num_slices >= 2
         p.export_glb_btn.setEnabled(can_3d)
         p.export_glb_btn.setToolTip("" if can_3d else
                                     "Needs a series with ≥ 2 slices — use Open Folder… on the series")
         p.set_metadata(volume.metadata)
 
-    def _sync_panel_to_active(self) -> None:
-        """Show the active pane's state in the sidebar (after switching panes or loading)."""
-        pane, p = self.active, self.panel
-        combo = p.series_combo
-        combo.blockSignals(True)
-        combo.setCurrentIndex(pane.series_index if 0 <= pane.series_index < combo.count() else -1)
-        combo.blockSignals(False)
-        self._rebuild_measure_list()
-        v = pane.volume
-        if v is None:
-            p.slice_slider.setEnabled(False)
-            p.slice_label.setText("—")
-            p.set_metadata({})
-            p.calib_warning.setVisible(False)
-            for b in (p.print_btn, p.preview_btn, p.pdf_btn, p.export_glb_btn, p.run_seg_btn):
-                b.setEnabled(False)
-            self._update_title()
-            self._update_undo_buttons()
-            return
-        self._configure_volume_widgets(v)
-        for widget, setter, value in ((p.slice_slider, "setValue", pane.slice_index),
-                                      (p.invert_check, "setChecked", pane.invert),
-                                      (p.preset_combo, "setCurrentIndex", pane.preset_index)):
-            widget.blockSignals(True)
-            getattr(widget, setter)(value)
-            widget.blockSignals(False)
-        self._sync_window_widgets()
-        self._update_slice_label()
-        self._update_title()
-        self._update_undo_buttons()
+        # Default window: DICOM tag if present, otherwise robust auto window.
+        p.preset_combo.blockSignals(True)
+        p.preset_combo.setCurrentIndex(0 if volume.default_window else 1)
+        p.preset_combo.blockSignals(False)
+        self.apply_preset(p.preset_combo.currentText())
+
+        if self.viewer3d.available and self.viewer3d.isVisible():
+            self.build_3d_model()
+        name = volume.metadata.get("Series", "") or ""
+        self.setWindowTitle(f"DICOM Viewer — {volume.modality} {name}".strip(" —"))
+        self.statusBar().showMessage(
+            f"Loaded {volume.num_slices} slice(s), {volume.shape[2]}×{volume.shape[1]} px, "
+            f"spacing {volume.pixel_spacing[0]:.3g}×{volume.pixel_spacing[1]:.3g} mm", 8000)
 
     # ---- rendering ------------------------------------------------------------------
     def render(self) -> None:
-        """Re-draw the ACTIVE pane and push its slice to the 3D view."""
-        display = self._render_pane(self.active)
-        if display is None:
-            return
-        self.viewer3d.update_slice(self.slice_index, display)
-        self._update_slice_label()
-
-    def _render_pane(self, pane: ViewerPane) -> Optional[np.ndarray]:
-        """Draw one pane with its own slice, window/level and overlay."""
-        v = pane.volume
-        if v is None:
-            return None
-        values = v.voxels[pane.slice_index]
-        display = apply_window(values, pane.window_center, pane.window_width, pane.invert)
-        pane.canvas.set_image(display, values, pane.slice_index, v.pixel_spacing, v.units)
-        if pane.segmentation is not None and self.panel.overlay_check.isChecked():
-            pane.canvas.set_overlay(label_overlay_rgba(pane.segmentation[pane.slice_index],
-                                                       self.panel.opacity_slider.value() / 100.0))
-        else:
-            pane.canvas.set_overlay(None)
-        self._update_annotations(pane)
-        return display
-
-    def _update_slice_label(self) -> None:
+        """Re-draw the current slice with the current window/level and overlay."""
         v = self.volume
-        if v is not None:
-            self.panel.slice_label.setText(
-                f"{self.slice_index + 1} / {v.num_slices}    z = {self.slice_index * v.slice_spacing:.1f} mm")
+        if v is None:
+            return
+        values = v.voxels[self.slice_index]
+        display = apply_window(values, self.window_center, self.window_width, self.invert)
+        self.canvas.set_image(display, values, self.slice_index, v.pixel_spacing, v.units)
 
-    def _update_annotations(self, pane: Optional[ViewerPane] = None) -> None:
-        pane = pane if pane is not None else self.active
-        v = pane.volume
+        if self.segmentation is not None and self.panel.overlay_check.isChecked():
+            rgba = label_overlay_rgba(self.segmentation[self.slice_index],
+                                      self.panel.opacity_slider.value() / 100.0)
+            self.canvas.set_overlay(rgba)
+        else:
+            self.canvas.set_overlay(None)
+        self._update_annotations()
+        self.viewer3d.update_slice(self.slice_index, display)
+        self.panel.slice_label.setText(
+            f"{self.slice_index + 1} / {v.num_slices}    "
+            f"z = {self.slice_index * v.slice_spacing:.1f} mm")
+
+    def _update_annotations(self) -> None:
+        v = self.volume
         if v is None:
             return
         md = v.metadata
@@ -4628,18 +3792,18 @@ class MainWindow(QMainWindow):
             return md.get(k, "—")
 
         tl = [val("Manufacturer"), f"Se: {val('Series number')}",
-              f"Im: {pane.slice_index + 1}/{v.num_slices}", val("Series")]
+              f"Im: {self.slice_index + 1}/{v.num_slices}", val("Series")]
         tr = [val("Patient"), val("Patient ID"), val("Study date"), val("Institution")]
         bl = [f"TR / TE: {val('TR / TE')}" if val("TR / TE") != "—" else "",
               f"Thickness: {val('Slice thickness')}" if val("Slice thickness") != "—" else "",
-              f"W: {pane.window_width:.6g}  L: {pane.window_center:.6g}"]  # zoom line added live by canvas
+              f"W: {self.window_width:.6g}  L: {self.window_center:.6g}"]  # zoom line added live by canvas
         br = [f"{v.modality}  {v.shape[2]}×{v.shape[1]}",
               f"{v.pixel_spacing[0]:.3g}×{v.pixel_spacing[1]:.3g} mm/px"]
 
         def clean(lines: list[str]) -> list[str]:
             return [ln for ln in lines if ln and ln != "—"]
 
-        pane.canvas.set_annotations(
+        self.canvas.set_annotations(
             {"tl": clean(tl), "tr": clean(tr), "bl": clean(bl), "br": clean(br)},
             orientation_labels(v.orientation))
 
@@ -4649,15 +3813,7 @@ class MainWindow(QMainWindow):
         index = int(np.clip(index, 0, self.volume.num_slices - 1))
         if index == self.slice_index and self.canvas._values is not None:
             return
-        delta = index - self.slice_index
         self.slice_index = index
-        if self.panel.sync_scroll_check.isChecked():       # move the other panes by the same amount
-            for pane in self.panes:
-                if pane is not self.active and pane.volume is not None:
-                    new = int(np.clip(pane.slice_index + delta, 0, pane.volume.num_slices - 1))
-                    if new != pane.slice_index:
-                        pane.slice_index = new
-                        self._render_pane(pane)
         if self.panel.slice_slider.value() != index:
             self.panel.slice_slider.blockSignals(True)
             self.panel.slice_slider.setValue(index)
@@ -4665,10 +3821,8 @@ class MainWindow(QMainWindow):
         self.render()
 
     def _toggle_annotations(self, on: bool) -> None:
-        self._annotations_on = bool(on)
-        for pane in self.panes:
-            pane.canvas.show_annotations = self._annotations_on
-            pane.canvas.viewport().update()
+        self.canvas.show_annotations = on
+        self.canvas.viewport().update()
 
     def step_slice(self, step: int) -> None:
         self.set_slice(self.slice_index + step)
@@ -4678,8 +3832,6 @@ class MainWindow(QMainWindow):
         v = self.volume
         if v is None:
             return
-        self._remember(f"Window preset “{name}”")
-        self.active.preset_index = max(0, self.panel.preset_combo.findText(name))
         preset = ControlPanel.WINDOW_PRESETS.get(name)
         if preset is None:
             c, w = v.default_window or auto_window(v.voxels)
@@ -4690,12 +3842,10 @@ class MainWindow(QMainWindow):
             c, w = (lo + hi) / 2.0, max(hi - lo, 1e-6)
         else:
             c, w = preset
-        self.set_window(c, w, remember=False)
+        self.set_window(c, w)
 
-    def set_window(self, center: float, width: float, remember: bool = True) -> None:
+    def set_window(self, center: float, width: float) -> None:
         width = max(float(width), 1e-6)
-        if remember and (float(center), width) != (self.window_center, self.window_width):
-            self._remember("Window / level", key="wl")      # one long drag = one undo step
         self.window_center, self.window_width = float(center), width
         self._sync_window_widgets()
         self.render()
@@ -4738,76 +3888,19 @@ class MainWindow(QMainWindow):
                         self.window_width + d_width_px * k)
 
     def _set_invert(self, on: bool) -> None:
-        if bool(on) != self.invert:
-            self._remember("Invert grayscale")
         self.invert = on
         self.render()
 
     # ---- tools & measurements --------------------------------------------------------
-    def _current_tool(self) -> str:
-        return Tool.MEASURE if self._measuring else self._nav_tool
-
-    def _apply_tool(self) -> None:
-        tool = self._current_tool()
-        for pane in self.panes:
-            pane.canvas.set_tool(tool)
-
     def _select_tool(self, tool: str) -> None:
-        """Pan or W/L (what a mouse drag does). Choosing one also stops measuring."""
-        if tool == Tool.MEASURE:
-            self.set_measuring(True)
-            return
-        self._nav_tool = tool
         self.panel.tool_buttons[tool].setChecked(True)
-        if self._measuring:
-            self.set_measuring(False)
-        else:
-            self._apply_tool()
+        self.canvas.set_tool(tool)
 
-    def toggle_measuring(self) -> None:
-        self.set_measuring(not self._measuring)
-
-    def set_measuring(self, on: bool) -> None:
-        """The "Start measuring" button: measuring is OFF until the user turns it on."""
-        on = bool(on)
-        self._measuring = on
-        btn = self.panel.measure_btn
-        if btn.isChecked() != on:
-            btn.blockSignals(True)
-            btn.setChecked(on)
-            btn.blockSignals(False)
-        btn.setText("■  Stop measuring" if on else "📏  Start measuring")
-        if not on:
-            for pane in self.panes:
-                pane.canvas.cancel_measurement()
-        self._apply_tool()
-        if on:
-            self.statusBar().showMessage("Measuring: click two points on the image. "
-                                         "Click “Stop measuring” or press Esc when you are done.")
-        else:
-            self.statusBar().showMessage("Measuring off", 4000)
-
-    def _escape(self) -> None:
-        """Esc: cancel a half-drawn line first; pressed again, stop measuring."""
-        if self.canvas._first_point is not None:
-            self.canvas.cancel_measurement()
-        elif self._measuring:
-            self.set_measuring(False)
-
-    def _add_measure_item(self, m: Measurement) -> None:
+    def _measurement_added(self, m: Measurement) -> None:
         unit = "mm" if self.volume and self.volume.spacing_calibrated else "px"
         item = QListWidgetItem(f"#{m.id}   {m.distance_mm:.2f} {unit}    slice {m.slice_index + 1}")
         item.setData(Qt.ItemDataRole.UserRole, m.id)
         self.panel.measure_list.addItem(item)
-
-    def _rebuild_measure_list(self) -> None:
-        self.panel.measure_list.clear()
-        for m in sorted(self.canvas.measurements(), key=lambda x: x.id):
-            self._add_measure_item(m)
-
-    def _measurement_added(self, m: Measurement) -> None:
-        self._remember(f"Add measurement #{m.id}", exclude_id=m.id)
-        self._add_measure_item(m)
         self._sync_3d_measurements()
         self.statusBar().showMessage(
             f"Distance #{m.id}: {m.distance_mm:.3f} mm  ({m.distance_px:.1f} px)", 10000)
@@ -4825,16 +3918,12 @@ class MainWindow(QMainWindow):
 
     def delete_selected_measurements(self) -> None:
         lst = self.panel.measure_list
-        if lst.selectedItems():
-            self._remember("Delete measurement")
         for item in lst.selectedItems():
             self.canvas.remove_measurement(item.data(Qt.ItemDataRole.UserRole))
             lst.takeItem(lst.row(item))
         self._sync_3d_measurements()
 
     def clear_measurements(self) -> None:
-        if self.canvas.measurements():
-            self._remember("Clear all measurements")
         self.canvas.clear_measurements()
         self.panel.measure_list.clear()
         self._sync_3d_measurements()
@@ -4916,7 +4005,7 @@ class MainWindow(QMainWindow):
         if not self._report_ready():
             return
         series = (self.volume.metadata.get("Series", "") or "report").replace("/", "-").replace(" ", "_")
-        default = os.path.join(default_save_dir(), f"{series}_slice{self.slice_index + 1}.pdf")
+        default = os.path.join(os.path.expanduser("~/Desktop"), f"{series}_slice{self.slice_index + 1}.pdf")
         path, _ = QFileDialog.getSaveFileName(self, "Save report as PDF", default, "PDF (*.pdf)")
         if not path:
             return
@@ -4950,7 +4039,7 @@ class MainWindow(QMainWindow):
             return
         self.canvas.cancel_measurement()
         series = (v.metadata.get("Series", "") or "dicom").replace("/", "-").replace(" ", "_")
-        default = os.path.join(default_save_dir(), f"{series}_3d.glb")
+        default = os.path.join(os.path.expanduser("~/Desktop"), f"{series}_3d.glb")
         path, _ = QFileDialog.getSaveFileName(self, "Export 3D model", default, "glTF binary (*.glb)")
         if not path:
             return
@@ -5003,19 +4092,15 @@ class MainWindow(QMainWindow):
 
     def _on_segmentation_done(self, result) -> None:
         vol, mask = result
-        pane = next((p for p in self.panes if p.volume is vol), None)
-        if pane is None:            # that series is no longer open
+        if vol is not self.volume:  # a different series was opened meanwhile
             return
-        pane.segmentation = mask
-        if pane is self.active:
-            self.panel.overlay_check.setChecked(True)
-            self.render()
-        else:
-            self._render_pane(pane)
+        self.segmentation = mask
+        self.panel.overlay_check.setChecked(True)
+        self.render()
         n = int(np.count_nonzero(mask))
-        voxel_ml = float(np.prod(vol.spacing_zyx)) / 1000.0
+        voxel_ml = float(np.prod(self.volume.spacing_zyx)) / 1000.0 if self.volume else 0.0
         self.statusBar().showMessage(f"Segmentation done: {n} voxels ≈ {n * voxel_ml:.1f} ml", 10000)
-        self._compute_label_surfaces(pane)
+        self._compute_label_surfaces()
 
     # ---- 3D view ---------------------------------------------------------------------------
     def set_layout(self, mode: str) -> None:
@@ -5026,13 +4111,13 @@ class MainWindow(QMainWindow):
             if not self.viewer3d.activate():
                 self.statusBar().showMessage("3D view unavailable — see the message in the 3D panel", 10000)
                 mode = "both"                 # keep the panel visible so the reason is readable
-        self.pane_splitter.setVisible(mode != "3d")
+        self.canvas.setVisible(mode != "3d")
         self.viewer3d.setVisible(mode != "2d")
         if mode == "both":
             total = max(2, sum(self.view_splitter.sizes()))
             self.view_splitter.setSizes([total // 2, total - total // 2])
-        if mode != "2d":
-            self._show_active_in_3d()
+        if mode != "2d" and self.volume is not None and self._model3d is None:
+            self.build_3d_model()
 
     def start_3d(self, disabled_by_flag: bool = False) -> None:
         """Called shortly after the window is shown, so 3D can never block the 2D app."""
@@ -5046,7 +4131,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self, "3D view turned off",
                 "The 3D view did not finish starting last time, so it is off for now.\n\n"
-                "You can retry with View → 2D + 3D Side by Side (" + _sc("⌘2", "Ctrl+2") + ").\n"
+                "You can retry with View → 2D + 3D Side by Side (⌘2).\n"
                 "If it fails again: pip install --upgrade vtk  — and send me the Terminal output.")
             return
         self.set_layout("both")
@@ -5070,106 +4155,72 @@ class MainWindow(QMainWindow):
         worker.signals.failed.connect(fail, queued)
         QThreadPool.globalInstance().start(worker)
 
-    def _show_active_in_3d(self) -> None:
-        """The 3D view always shows the active pane's series (models are cached per pane)."""
-        v3 = self.viewer3d
-        if not (v3.available and v3.isVisible()):
-            return
-        pane = self.active
-        if pane.volume is None:
-            v3.clear()
-            return
-        if pane.model3d is None:
-            self.build_3d_model()
-            return
-        if v3.model is not pane.model3d:
-            v3.set_model(pane.model3d, pane.volume)
-            for layer in pane.structures3d:
-                v3.set_structure(layer)
-        self.render()                  # pushes the current slice texture
-        self._sync_3d_measurements()
-
     def build_3d_model(self) -> None:
         if self.volume is None or not self.viewer3d.available:
             return
         if self.volume.num_slices < 2:
             self.viewer3d.set_busy("3D needs a series with ≥ 2 slices — use Open Folder… on the series")
             return
-        vol, labels = self.volume, self.segmentation
-        if id(vol) in self._building3d:
-            self.viewer3d.set_busy("Building 3D model… (a few seconds)")
-            return
-        self._building3d.add(id(vol))
         self._model3d_token += 1
-        token = self._model3d_token
+        token, vol, labels = self._model3d_token, self.volume, self.segmentation
         top = self.viewer3d.bright_spin.value() if self.viewer3d.available else 2.0
         self.viewer3d.set_busy("Building 3D model… (a few seconds)")
 
         def job(_progress):
-            try:
-                model = AnatomyModel(vol)
-                structures = []
-                bright = model.bright_regions_layer(top)
-                if bright is not None:
-                    structures.append(bright)
-                if labels is not None:
-                    structures.extend(model.label_layers(labels))
-                return token, vol, model, structures, None
-            except Exception as exc:          # reported in the 3D panel, never lost
-                traceback.print_exc()
-                return token, vol, None, [], f"{type(exc).__name__}: {exc}"
+            model = AnatomyModel(vol)
+            structures = []
+            bright = model.bright_regions_layer(top)
+            if bright is not None:
+                structures.append(bright)
+            if labels is not None:
+                structures.extend(model.label_layers(labels))
+            return token, vol, model, structures
 
         self._run_side_job(job, self._on_3d_built, "3D build")
 
     def _on_3d_built(self, result) -> None:
-        _token, vol, model, structures, error = result
-        self._building3d.discard(id(vol))
-        if error is not None:
-            if vol is self.volume:
-                self.viewer3d.set_busy(f"3D build failed: {error}")
-            return
-        for pane in self.panes:                 # cache it on the pane(s) showing this series
-            if pane.volume is vol:
-                pane.model3d, pane.structures3d = model, list(structures)
-        if vol is self.volume:
-            self._show_active_in_3d()
+        token, vol, model, structures = result
+        if token != self._model3d_token or vol is not self.volume:
+            return                     # stale: another series was opened meanwhile
+        self._model3d = model
+        self.viewer3d.set_model(model, vol)
+        for layer in structures:
+            self.viewer3d.set_structure(layer)
+        self.render()                  # pushes the current slice texture
+        self._sync_3d_measurements()
 
     def _compute_bright_regions(self, top_percent: float) -> None:
-        pane = self.active
-        model = pane.model3d
+        model, token = self._model3d, self._model3d_token
         if model is None:
             return
         self.viewer3d.set_busy(f"Finding the brightest {top_percent:g}% of inner tissue…")
 
-        def done(layer):
-            if pane not in self.panes or pane.model3d is not model:
+        def done(result):
+            tok, layer = result
+            if tok != self._model3d_token:
                 return
-            pane.structures3d = [s for s in pane.structures3d if s.key != "bright"] + ([layer] if layer else [])
-            if pane is self.active and self.viewer3d.model is model:
-                if layer is None:
-                    self.viewer3d.remove_structures("bright")
-                else:
-                    self.viewer3d.set_structure(layer)
-                self.viewer3d.set_busy("Highlight updated")
+            if layer is None:
+                self.viewer3d.remove_structures("bright")
+            else:
+                self.viewer3d.set_structure(layer)
+            self.viewer3d.set_busy("Highlight updated")
 
-        self._run_side_job(lambda _p: model.bright_regions_layer(top_percent), done, "Highlight")
+        self._run_side_job(lambda _p: (token, model.bright_regions_layer(top_percent)), done, "Highlight")
 
-    def _compute_label_surfaces(self, pane: Optional[ViewerPane] = None) -> None:
-        pane = pane if pane is not None else self.active
-        model, labels = pane.model3d, pane.segmentation
+    def _compute_label_surfaces(self) -> None:
+        model, token, labels = self._model3d, self._model3d_token, self.segmentation
         if model is None or labels is None:
             return
 
-        def done(layers):
-            if pane not in self.panes or pane.model3d is not model:
+        def done(result):
+            tok, layers = result
+            if tok != self._model3d_token:
                 return
-            pane.structures3d = [s for s in pane.structures3d if not s.key.startswith("seg")] + list(layers)
-            if pane is self.active and self.viewer3d.model is model:
-                self.viewer3d.remove_structures("seg")
-                for layer in layers:
-                    self.viewer3d.set_structure(layer)
+            self.viewer3d.remove_structures("seg")
+            for layer in layers:
+                self.viewer3d.set_structure(layer)
 
-        self._run_side_job(lambda _p: model.label_layers(labels), done, "Segmentation surfaces")
+        self._run_side_job(lambda _p: (token, model.label_layers(labels)), done, "Segmentation surfaces")
 
     def closeEvent(self, event) -> None:
         QSettings().setValue(Viewer3D.PENDING_KEY, False)   # a normal quit is not a failed 3D start
@@ -5193,7 +4244,6 @@ class MainWindow(QMainWindow):
             self._busy = False
             p.progress.setVisible(False)
             self._workers.discard(worker)
-            QTimer.singleShot(0, self._drain_load_queue)   # next queued pane, if any
 
         def ok(result):
             finish()
@@ -5218,14 +4268,8 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, event) -> None:
         paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
-        if not paths:
-            return
-        target = self.childAt(event.position().toPoint())    # drop onto a pane -> load it there
-        while target is not None and not isinstance(target, ViewerPane):
-            target = target.parentWidget()
-        if target in self.panes:
-            self.set_active(target)
-        self.load_paths(paths)
+        if paths:
+            self.load_paths(paths)
 
 
 STYLESHEET = """
@@ -5242,16 +4286,6 @@ QPushButton, QToolButton { background: #2c2c32; border: 1px solid #3a3a42; borde
 QPushButton:hover, QToolButton:hover { background: #36363d; }
 QPushButton:pressed, QToolButton:pressed { background: #232327; }
 QPushButton:disabled { color: #66666e; }
-QPushButton#measureBtn { font-weight: 600; padding: 8px 10px; }
-QPushButton#addBtn { font-weight: 600; padding: 7px 10px; background: #1f3a5c; border-color: #2d5b8f; }
-QPushButton#addBtn:hover { background: #26476f; }
-QPushButton#measureBtn:checked { background: #d93025; border-color: #d93025; color: white; }
-QFrame#pane { border: 2px solid #26262b; border-radius: 4px; }
-QFrame#pane[active="true"] { border: 2px solid #0a84ff; }
-QWidget#paneHeader { background: #151517; }
-QLabel#paneTitle { font-weight: 700; color: #ffffff; padding: 0 4px; }
-QToolButton#paneBtn { padding: 2px 6px; border-radius: 4px; }
-QToolButton:disabled { color: #55555c; }
 QCheckBox { spacing: 6px; }
 QToolButton:checked { background: #0a84ff; border-color: #0a84ff; color: white; }
 QComboBox, QDoubleSpinBox { background: #26262b; border: 1px solid #3a3a42; border-radius: 6px; padding: 4px 6px; }
@@ -5303,7 +4337,7 @@ def self_test() -> int:
 
 
 # =============================================================================
-# 5. APP LAUNCHERS  (python dicom_viewer.py --install-launcher)  macOS · Windows · Linux
+# 5. macOS APP LAUNCHER  (python3 dicom_viewer.py --install-launcher)
 # =============================================================================
 #
 # Creates ~/Applications/DICOM Viewer.app — a tiny app bundle whose executable
@@ -5388,115 +4422,16 @@ def make_app_icon_image(size: int) -> QImage:
     return img
 
 
-def _png_bytes(image: QImage) -> bytes:
-    from PyQt6.QtCore import QBuffer, QIODevice
-    buf = QBuffer()
-    buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    image.save(buf, "PNG")
-    return bytes(buf.data())
-
-
-def write_ico(path: str, pngs: Sequence[tuple[int, bytes]]) -> None:
-    """Windows .ico with PNG-compressed images (supported since Windows Vista)."""
-    header = struct.pack("<HHH", 0, 1, len(pngs))
-    offset = 6 + 16 * len(pngs)
-    entries, blobs = b"", b""
-    for size, data in pngs:
-        entries += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(data), offset)
-        blobs += data
-        offset += len(data)
-    with open(path, "wb") as fh:
-        fh.write(header + entries + blobs)
-
-
-def _windows_paths() -> tuple[str, str]:
-    """(pythonw.exe or python.exe, folder for the icon/log next to the script)."""
-    exe_dir = os.path.dirname(sys.executable)
-    pyw = os.path.join(exe_dir, "pythonw.exe")      # no console window
-    return (pyw if os.path.exists(pyw) else sys.executable), os.path.dirname(os.path.abspath(__file__))
-
-
-_WIN_SHORTCUT_PS = r"""
-$ws = New-Object -ComObject WScript.Shell
-foreach ($dir in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
-  $path = Join-Path $dir ($env:DV_NAME + '.lnk')
-  if ($env:DV_REMOVE -eq '1') { if (Test-Path $path) { Remove-Item $path -Force }; continue }
-  $lnk = $ws.CreateShortcut($path)
-  $lnk.TargetPath = $env:DV_TARGET
-  $lnk.Arguments = '"' + $env:DV_SCRIPT + '"'
-  $lnk.WorkingDirectory = $env:DV_DIR
-  $lnk.IconLocation = $env:DV_ICON + ',0'
-  $lnk.Description = 'DICOM viewer and measurement tool'
-  $lnk.Save()
-  Write-Output $path
-}
-"""
-
-
-def _run_powershell(script: str, extra_env: dict) -> "subprocess.CompletedProcess":
-    import subprocess
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-                          env=dict(os.environ, **extra_env), capture_output=True, text=True,
-                          timeout=120, creationflags=flags)
-
-
-def _install_launcher_windows() -> int:
-    """Start-menu + Desktop shortcuts (with icon) that run this script with pythonw.exe."""
-    target, folder = _windows_paths()
-    ico = os.path.join(folder, f"{APP_NAME}.ico")
-    write_ico(ico, [(n, _png_bytes(make_app_icon_image(n))) for n in (16, 24, 32, 48, 64, 128, 256)])
-    r = _run_powershell(_WIN_SHORTCUT_PS, {"DV_NAME": APP_NAME, "DV_TARGET": target,
-                                           "DV_SCRIPT": os.path.abspath(__file__), "DV_DIR": folder,
-                                           "DV_ICON": ico, "DV_REMOVE": "0"})
-    if r.returncode != 0:
-        log(f"Could not create shortcuts: {r.stderr.strip()}")
-        return 1
-    log("Shortcuts created:\n  " + "\n  ".join(p for p in r.stdout.splitlines() if p.strip()))
-    log(f"Uses Python {target}")
-    log(f"Log file:   {os.path.join(folder, 'dicom_viewer.log')}")
-    return 0
-
-
-def _install_launcher_linux() -> int:
-    """~/.local/share/applications/dicom-viewer.desktop (menu entry) + Desktop copy."""
-    script = os.path.abspath(__file__)
-    icon_dir = os.path.expanduser("~/.local/share/icons/hicolor/256x256/apps")
-    os.makedirs(icon_dir, exist_ok=True)
-    icon = os.path.join(icon_dir, "dicom-viewer.png")
-    make_app_icon_image(256).save(icon, "PNG")
-    entry = (f"[Desktop Entry]\nType=Application\nName={APP_NAME}\nComment=DICOM viewer and measurement tool\n"
-             f'Exec="{sys.executable}" "{script}" %F\nIcon={icon}\nTerminal=false\nCategories=Graphics;Science;MedicalSoftware;\n')
-    apps = os.path.expanduser("~/.local/share/applications")
-    os.makedirs(apps, exist_ok=True)
-    paths = [os.path.join(apps, "dicom-viewer.desktop")]
-    desk = default_save_dir()
-    if os.path.isdir(desk) and desk != os.path.expanduser("~"):
-        paths.append(os.path.join(desk, "dicom-viewer.desktop"))
-    for p in paths:
-        with open(p, "w", encoding="utf-8") as fh:
-            fh.write(entry)
-        os.chmod(p, 0o755)
-    log("Menu entry created:\n  " + "\n  ".join(paths))
-    return 0
-
-
 def install_launcher() -> int:
-    """macOS: .app in ~/Applications + Desktop link · Windows: Start menu + Desktop
-    shortcuts · Linux: application-menu entry."""
-    if IS_WINDOWS:
-        return _install_launcher_windows()
-    if not IS_MAC:
-        return _install_launcher_linux()
-    return _install_launcher_macos()
-
-
-def _install_launcher_macos() -> int:
     """Create the .app bundle in ~/Applications and a Desktop shortcut."""
     import plistlib
     import shutil
     import subprocess
     import tempfile
+    if sys.platform != "darwin":
+        log("The app launcher is for macOS. On Linux/Windows create a shortcut to:  "
+            f"{sys.executable} {os.path.abspath(__file__)}")
+        return 1
     script = os.path.abspath(__file__)
     python = sys.executable                    # venv python (keep the venv path, don't resolve symlinks)
     apps_dir = os.path.expanduser("~/Applications")
@@ -5584,19 +4519,6 @@ exec "$PY" "$SCRIPT" "$@" >> "$LOG" 2>&1
 
 def uninstall_launcher() -> int:
     import shutil
-    if IS_WINDOWS:
-        target, folder = _windows_paths()
-        _run_powershell(_WIN_SHORTCUT_PS, {"DV_NAME": APP_NAME, "DV_TARGET": target, "DV_SCRIPT": "",
-                                           "DV_DIR": folder, "DV_ICON": "", "DV_REMOVE": "1"})
-        log("Shortcuts removed")
-        return 0
-    if not IS_MAC:
-        for p in (os.path.expanduser("~/.local/share/applications/dicom-viewer.desktop"),
-                  os.path.join(default_save_dir(), "dicom-viewer.desktop")):
-            if os.path.exists(p):
-                os.remove(p)
-        log("Menu entry removed")
-        return 0
     app = os.path.expanduser(f"~/Applications/{APP_NAME}.app")
     link = os.path.expanduser(f"~/Desktop/{APP_NAME}")
     if os.path.islink(link):
@@ -5607,31 +4529,12 @@ def uninstall_launcher() -> int:
     return 0
 
 
-def _ensure_output_streams() -> None:
-    """pythonw.exe (Windows shortcuts) has no console: sys.stdout/stderr are None,
-    which would break faulthandler and tracebacks. Send them to a log file."""
-    if sys.stdout is not None and sys.stderr is not None:
-        return
-    folder = os.path.dirname(os.path.abspath(__file__))
-    try:
-        fh = open(os.path.join(folder, "dicom_viewer.log"), "a", encoding="utf-8", buffering=1)
-    except OSError:
-        fh = open(os.devnull, "w")
-    sys.stdout = sys.stdout or fh
-    sys.stderr = sys.stderr or fh
-    print(f"=== {datetime.now():%Y-%m-%d %H:%M:%S} ===", file=sys.stderr)
-
-
 def main() -> int:
     global DEBUG
-    _ensure_output_streams()
     faulthandler.enable()                      # print a traceback on hard crashes (segfaults)
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
     DEBUG = "--debug" in flags
-    if "--version" in flags:
-        print(f"DICOM Viewer {APP_VERSION}  ({os.path.abspath(__file__)})")
-        return 0
     if "--selftest" in flags:
         return self_test()
     if "--uninstall-launcher" in flags:
@@ -5646,13 +4549,6 @@ def main() -> int:
 
     # If start-up hangs, dump every thread's stack to Terminal after 45 s.
     faulthandler.dump_traceback_later(45, exit=False)
-    if IS_WINDOWS:   # own taskbar group + icon instead of Python's
-        try:
-            import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_BUNDLE_ID)
-        except Exception:
-            pass
-    log(f"DICOM Viewer {APP_VERSION} — {os.path.abspath(__file__)}")
     log("starting Qt…")
     app = QApplication([sys.argv[0]])
     app.setApplicationName("DICOM Viewer")
@@ -5660,7 +4556,7 @@ def main() -> int:
     app.setStyle("Fusion")          # consistent dark styling on macOS
     app.setStyleSheet(STYLESHEET)
     try:
-        app.setWindowIcon(QIcon(QPixmap.fromImage(make_app_icon_image(512))))   # Dock / taskbar icon
+        app.setWindowIcon(QIcon(QPixmap.fromImage(make_app_icon_image(512))))   # Dock icon
     except Exception:
         pass
     win = MainWindow()
